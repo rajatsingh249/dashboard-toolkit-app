@@ -655,8 +655,60 @@ const CONV_X_START_OFFSET = 200;
 const CONV_NODE_W = 110;
 const CONV_X_GAP = 145;
 
-let nodeLayout = {};   // nodeId -> { x, y, w, h, color, label, kind }
+// Text wrapping config
+const CHARS_PER_LINE_LARGE = 16;  // channel + subchannel boxes (font ~13px, w=130)
+const CHARS_PER_LINE_STAGE = 18;  // stage pills (font ~10px, w=130)
+const CHARS_PER_LINE_CONV = 14;   // convergence boxes (font ~12px, w=110)
+const MAX_LINES = 3;              // cap to avoid blow-up
+const LINE_HEIGHT_LARGE = 14;
+const LINE_HEIGHT_STAGE = 12;
+const LINE_HEIGHT_CONV = 14;
+
+let nodeLayout = {};   // nodeId -> { x, y, w, h, color, label, kind, lines }
 let flowLayout = {};   // flowId -> { from, to, color }
+
+// Wrap a label into multiple lines, capped at MAX_LINES. Last line truncated with … if needed.
+function wrapLabel(text, charsPerLine) {
+  if (!text) return [''];
+  const words = String(text).split(/\s+/);
+  const lines = [];
+  let current = '';
+  for (const w of words) {
+    if (!current) {
+      current = w;
+    } else if ((current + ' ' + w).length <= charsPerLine) {
+      current += ' ' + w;
+    } else {
+      lines.push(current);
+      current = w;
+      if (lines.length >= MAX_LINES) break;
+    }
+  }
+  if (current && lines.length < MAX_LINES) lines.push(current);
+  // If we hit cap, truncate last line with ellipsis to cover remaining text
+  if (lines.length === MAX_LINES) {
+    // Did we consume all words?
+    const consumed = lines.join(' ').replace(/\s+/g, ' ').trim();
+    const original = words.join(' ').replace(/\s+/g, ' ').trim();
+    if (consumed !== original) {
+      let last = lines[MAX_LINES - 1];
+      if (last.length > charsPerLine - 1) last = last.slice(0, charsPerLine - 1);
+      lines[MAX_LINES - 1] = last + '…';
+    }
+  }
+  // Long single words that exceed line width: hard-break
+  return lines.map(line => {
+    if (line.length <= charsPerLine) return line;
+    return line.slice(0, charsPerLine - 1) + '…';
+  });
+}
+
+function boxHeightFromLines(numLines, kind) {
+  if (kind === 'stage') {
+    return Math.max(NODE_H - 6, numLines * LINE_HEIGHT_STAGE + 10);
+  }
+  return Math.max(NODE_H, numLines * LINE_HEIGHT_LARGE + 10);
+}
 
 function computeLayout() {
   nodeLayout = {};
@@ -674,62 +726,96 @@ function computeLayout() {
 
   currentData.paths.forEach(p => {
     const pathStartY = currentY;
-    const channelY = currentY + (p.subchannels.length * ROW_SPACING) / 2 - ROW_SPACING / 2;
 
-    // Channel node
+    // PASS 1: For each subchannel in this path, calculate its row height
+    // by wrapping its label and all its stage labels, and taking the max
+    const rowHeights = [];
+    p.subchannels.forEach(sub => {
+      const subLines = wrapLabel(sub.name, CHARS_PER_LINE_LARGE);
+      const subBoxH = boxHeightFromLines(subLines.length, 'subchannel');
+      let maxH = subBoxH;
+      p.stages.forEach(st => {
+        const stLines = wrapLabel(st.name, CHARS_PER_LINE_STAGE);
+        const stBoxH = boxHeightFromLines(stLines.length, 'stage');
+        if (stBoxH > maxH) maxH = stBoxH;
+      });
+      rowHeights.push(maxH);
+    });
+
+    // Calculate row Y positions with proper vertical spacing
+    const ROW_GAP = 8;  // gap between rows
+    const subRowYs = [];
+    let yCursor = currentY;
+    rowHeights.forEach(h => {
+      subRowYs.push(yCursor);
+      yCursor += h + ROW_GAP;
+    });
+    const totalPathHeight = yCursor - currentY - ROW_GAP;
+
+    // Channel node — spans the full height of all its subchannel rows
+    const channelLines = wrapLabel(p.name, CHARS_PER_LINE_LARGE);
+    const channelBoxH = boxHeightFromLines(channelLines.length, 'channel');
+    const channelY = currentY + totalPathHeight / 2 - channelBoxH / 2;
     nodeLayout[p.id] = {
       x: STAGE_X_START, y: channelY,
-      w: NODE_W, h: NODE_H,
+      w: NODE_W, h: channelBoxH,
       color: p.color, label: p.name,
+      lines: channelLines,
       kind: 'channel', pathId: p.id,
     };
 
-    // Subchannels
+    // Subchannels + stages, aligned to the row
     p.subchannels.forEach((sub, idx) => {
-      const subY = currentY + idx * ROW_SPACING;
+      const rowY = subRowYs[idx];
+      const rowH = rowHeights[idx];
+
+      const subLines = wrapLabel(sub.name, CHARS_PER_LINE_LARGE);
       nodeLayout[sub.id] = {
-        x: STAGE_X_START + STAGE_X_GAP, y: subY,
-        w: NODE_W, h: NODE_H,
+        x: STAGE_X_START + STAGE_X_GAP, y: rowY,
+        w: NODE_W, h: rowH,
         color: p.color, label: sub.name,
+        lines: subLines,
         kind: 'subchannel', pathId: p.id, parent: p.id,
       };
       flowLayout[`${p.id}__to__${sub.id}`] = { from: p.id, to: sub.id, color: p.color };
 
-      // Stages for this sub
       let prevId = sub.id;
       p.stages.forEach((st, stIdx) => {
         const nodeId = `${sub.id}__${st.id}`;
         const stX = STAGE_X_START + STAGE_X_GAP * (stIdx + 2);
+        const stLines = wrapLabel(st.name, CHARS_PER_LINE_STAGE);
         nodeLayout[nodeId] = {
-          x: stX, y: subY,
-          w: NODE_W, h: NODE_H - 6,
+          x: stX, y: rowY,
+          w: NODE_W, h: rowH,
           color: p.color, label: st.name,
+          lines: stLines,
           kind: 'stage', pathId: p.id, stageId: st.id, parent: sub.id,
         };
         flowLayout[`${prevId}__to__${nodeId}`] = { from: prevId, to: nodeId, color: p.color };
         prevId = nodeId;
       });
 
-      // Connect final stage to conv_1f
       flowLayout[`${prevId}__to__conv_1f`] = { from: prevId, to: 'conv_1f', color: p.color };
     });
 
-    currentY += p.subchannels.length * ROW_SPACING + 24;
+    currentY += totalPathHeight + 24;
   });
 
   const totalUsableHeight = currentY - TOP_PADDING - 20;
   const midY = TOP_PADDING + 20 + totalUsableHeight / 2;
 
-  // Convergence chain — heights decreasing
   const SIZE_MAP = { xl: 220, l: 140, m: 100, s: 70 };
   currentData.convergence.forEach((c, i) => {
-    const h = SIZE_MAP[c.size] || 80;
+    const baseH = SIZE_MAP[c.size] || 80;
+    const convLines = wrapLabel(c.name, CHARS_PER_LINE_CONV);
+    const h = Math.max(baseH, convLines.length * LINE_HEIGHT_CONV + 20);
     nodeLayout[c.id] = {
       x: convStartX + i * CONV_X_GAP,
       y: midY - h / 2,
       w: CONV_NODE_W, h,
       color: c.color,
       label: c.name,
+      lines: convLines,
       kind: 'convergence',
       convIdx: i,
     };
@@ -811,24 +897,43 @@ function renderSankey() {
     const isDimmed = selected && !isSel && !isNodeRelatedToSelection(nodeId);
 
     if (n.kind === 'convergence') {
+      const lines = n.lines || [n.label];
+      const lineH = LINE_HEIGHT_CONV;
+      const startY = n.y + (n.h - lines.length * lineH) / 2 + lineH * 0.75;
+      const textTspans = lines.map((l, i) =>
+        `<tspan x="${n.x + n.w / 2}" dy="${i === 0 ? 0 : lineH}">${escapeHtml(l)}</tspan>`
+      ).join('');
       parts.push(`<g class="flow-node ${isSel ? 'selected' : ''} ${isDimmed ? 'dimmed' : ''}" data-node-id="${nodeId}">
         <rect class="node-rect" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="6" fill="${color}" stroke="${color}" stroke-width="1"/>
-        <text class="node-label" x="${n.x + n.w / 2}" y="${n.y + 18}" fill="white" text-anchor="middle" font-weight="600" style="font-size:12px">${escapeHtml(n.label)}</text>
+        <text class="node-label" x="${n.x + n.w / 2}" y="${startY}" fill="white" text-anchor="middle" font-weight="600" style="font-size:12px">${textTspans}</text>
         ${posCount > 0 ? `<g style="pointer-events:none"><circle cx="${n.x + n.w / 2 - 14}" cy="${n.y + n.h - 16}" r="10" fill="#1d9e75" stroke="white" stroke-width="1.5"/><text x="${n.x + n.w / 2 - 14}" y="${n.y + n.h - 13}" text-anchor="middle" font-size="10" font-weight="700" fill="white">+${posCount}</text></g>` : ''}
         ${negCount > 0 ? `<g style="pointer-events:none"><circle cx="${n.x + n.w / 2 + 14}" cy="${n.y + n.h - 16}" r="10" fill="#c44545" stroke="white" stroke-width="1.5"/><text x="${n.x + n.w / 2 + 14}" y="${n.y + n.h - 13}" text-anchor="middle" font-size="10" font-weight="700" fill="white">−${negCount}</text></g>` : ''}
       </g>`);
     } else if (n.kind === 'stage') {
+      const lines = n.lines || [n.label];
+      const lineH = LINE_HEIGHT_STAGE;
+      const startY = n.y + (n.h - lines.length * lineH) / 2 + lineH * 0.8;
+      const textTspans = lines.map((l, i) =>
+        `<tspan x="${n.x + 6}" dy="${i === 0 ? 0 : lineH}">${escapeHtml(l)}</tspan>`
+      ).join('');
+      // Badge positioning: place badges at top-right so they don't overlap multi-line text
       parts.push(`<g class="flow-node ${isSel ? 'selected' : ''} ${isDimmed ? 'dimmed' : ''}" data-node-id="${nodeId}">
-        <rect class="node-rect" x="${n.x}" y="${n.y + 3}" width="${n.w}" height="${n.h}" rx="4" fill="${lightColor}" stroke="${color}" stroke-width="0.5" opacity="0.6"/>
-        <text class="node-label" x="${n.x + 6}" y="${n.y + 15}" fill="${color}" style="font-size:10px;font-weight:500">${escapeHtml(n.label)}</text>
-        ${posCount > 0 ? `<g style="pointer-events:none"><rect x="${n.x + n.w - 32}" y="${n.y + 6}" width="14" height="${n.h - 6}" rx="2" fill="#1d9e75"/><text x="${n.x + n.w - 25}" y="${n.y + 17}" text-anchor="middle" font-size="9" font-weight="600" fill="white">+${posCount}</text></g>` : ''}
-        ${negCount > 0 ? `<g style="pointer-events:none"><rect x="${n.x + n.w - 16}" y="${n.y + 6}" width="14" height="${n.h - 6}" rx="2" fill="#c44545"/><text x="${n.x + n.w - 9}" y="${n.y + 17}" text-anchor="middle" font-size="9" font-weight="600" fill="white">−${negCount}</text></g>` : ''}
+        <rect class="node-rect" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="4" fill="${lightColor}" stroke="${color}" stroke-width="0.5" opacity="0.6"/>
+        <text class="node-label" x="${n.x + 6}" y="${startY}" fill="${color}" style="font-size:10px;font-weight:500">${textTspans}</text>
+        ${posCount > 0 ? `<g style="pointer-events:none"><rect x="${n.x + n.w - 32}" y="${n.y + 4}" width="14" height="14" rx="2" fill="#1d9e75"/><text x="${n.x + n.w - 25}" y="${n.y + 14}" text-anchor="middle" font-size="9" font-weight="600" fill="white">+${posCount}</text></g>` : ''}
+        ${negCount > 0 ? `<g style="pointer-events:none"><rect x="${n.x + n.w - 16}" y="${n.y + 4}" width="14" height="14" rx="2" fill="#c44545"/><text x="${n.x + n.w - 9}" y="${n.y + 14}" text-anchor="middle" font-size="9" font-weight="600" fill="white">−${negCount}</text></g>` : ''}
       </g>`);
     } else {
       // channel + subchannel
+      const lines = n.lines || [n.label];
+      const lineH = LINE_HEIGHT_LARGE;
+      const startY = n.y + (n.h - lines.length * lineH) / 2 + lineH * 0.8;
+      const textTspans = lines.map((l, i) =>
+        `<tspan x="${n.x + 8}" dy="${i === 0 ? 0 : lineH}">${escapeHtml(l)}</tspan>`
+      ).join('');
       parts.push(`<g class="flow-node ${isSel ? 'selected' : ''} ${isDimmed ? 'dimmed' : ''}" data-node-id="${nodeId}">
         <rect class="node-rect" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="5" fill="${color}" stroke="${color}" stroke-width="1"/>
-        <text class="node-label" x="${n.x + 8}" y="${n.y + 16}" fill="white" font-weight="500">${escapeHtml(n.label)}</text>
+        <text class="node-label" x="${n.x + 8}" y="${startY}" fill="white" font-weight="500">${textTspans}</text>
         ${posCount > 0 ? `<g style="pointer-events:none"><circle cx="${n.x + n.w - 22}" cy="${n.y + 12}" r="7" fill="#1d9e75" stroke="white" stroke-width="1"/><text x="${n.x + n.w - 22}" y="${n.y + 15}" text-anchor="middle" font-size="9" font-weight="600" fill="white">+${posCount}</text></g>` : ''}
         ${negCount > 0 ? `<g style="pointer-events:none"><circle cx="${n.x + n.w - 8}" cy="${n.y + 12}" r="7" fill="#c44545" stroke="white" stroke-width="1"/><text x="${n.x + n.w - 8}" y="${n.y + 15}" text-anchor="middle" font-size="9" font-weight="600" fill="white">−${negCount}</text></g>` : ''}
       </g>`);
