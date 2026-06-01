@@ -25,6 +25,26 @@ const COLORS_LIGHT = { mk: '#a8d4c4', sl: '#dbb597', rk: '#c89aa8', out: '#aaaaa
 
 const DEFAULT_TEAM = ['Mateusz F', 'Paulina C', 'Urszula Z', 'Alan K', 'Jakub C', 'Jakub S', 'Jacek W', 'Piotr W'];
 
+// Status normalization: map legacy statuses to current set
+// Current set: proposed, running, scaleup, kill
+function normalizeStatus(s) {
+  if (!s) return 'proposed';
+  const v = String(s).toLowerCase();
+  if (v === 'measured') return 'scaleup';
+  if (v === 'killed') return 'kill';
+  if (['proposed', 'running', 'scaleup', 'kill'].includes(v)) return v;
+  return 'proposed';
+}
+
+function statusLabel(s) {
+  const v = normalizeStatus(s);
+  return { proposed: 'Proposed', running: 'Running', scaleup: 'Scale up', kill: 'Kill' }[v] || 'Proposed';
+}
+
+function todayStr() {
+  return new Date().toISOString().slice(0, 10);
+}
+
 // ====================================================================
 // PASSWORD HASHING (SHA-256)
 // ====================================================================
@@ -1168,8 +1188,8 @@ function renderAddForm(dir) {
           <select class="form-select" id="add-status">
             <option value="proposed">Proposed</option>
             <option value="running">Running</option>
-            <option value="measured">Measured</option>
-            <option value="killed">Killed</option>
+            <option value="scaleup">Scale up</option>
+            <option value="kill">Kill</option>
           </select>
         </div>
       </div>
@@ -1195,17 +1215,21 @@ function renderAddForm(dir) {
 
 function renderPoint(p) {
   const isExpanded = expandedPoint === p.id;
+  const st = normalizeStatus(p.status);
   return `
     <div class="point-card ${isExpanded ? 'expanded' : ''}" data-point-id="${p.id}">
       <div class="point-title">${escapeHtml(p.title)}</div>
       <div class="point-meta">
         <span class="point-owner">${escapeHtml(p.owner)}</span>
-        <span class="point-status ${p.status}">${escapeHtml(p.status)}</span>
-        ${p.created ? `<span>${escapeHtml(p.created)}</span>` : ''}
+        <span class="point-status ${st}">${escapeHtml(statusLabel(st))}</span>
+        ${p.created ? `<span>added ${escapeHtml(p.created)}</span>` : ''}
       </div>
       <div class="point-detail">
         ${p.hypothesis ? `<div class="point-detail-row"><strong>Hypothesis:</strong> ${escapeHtml(p.hypothesis)}</div>` : '<div class="point-detail-row" style="color:var(--ink-mute);font-style:italic">No hypothesis yet</div>'}
         ${p.evidence ? `<div class="point-detail-row"><strong>Evidence:</strong> ${escapeHtml(p.evidence)}</div>` : '<div class="point-detail-row" style="color:var(--ink-mute);font-style:italic">No evidence yet</div>'}
+        <div class="point-detail-row" style="color:var(--ink-mute);font-size:10px;margin-top:6px">
+          Added ${escapeHtml(p.created || '—')}${p.author ? ' by ' + escapeHtml(p.author) : ''}${p.last_edited ? ` · last edited ${escapeHtml(p.last_edited)}${p.last_editor ? ' by ' + escapeHtml(p.last_editor) : ''}` : ''}
+        </div>
         <div class="point-actions">
           <button data-edit-point="${p.id}">Edit</button>
           <button class="danger" data-delete-point="${p.id}">Delete</button>
@@ -1262,8 +1286,10 @@ function saveNewPoint(dir) {
     status: document.getElementById('add-status').value,
     hypothesis: document.getElementById('add-hypothesis').value.trim(),
     evidence: document.getElementById('add-evidence').value.trim(),
-    created: new Date().toISOString().slice(0, 10),
+    created: todayStr(),
     author: editorName || 'unknown',
+    last_edited: '',
+    last_editor: '',
   };
   if (selected.type === 'node') {
     if (!currentData.pointsByNode) currentData.pointsByNode = {};
@@ -1306,10 +1332,14 @@ function editPoint(id) {
   if (newHyp !== null) p.hypothesis = newHyp.trim();
   const newEv = prompt('Evidence / data (leave blank to keep):', p.evidence || '');
   if (newEv !== null) p.evidence = newEv.trim();
-  const newStatus = prompt('Status (proposed / running / measured / killed):', p.status);
-  if (newStatus && ['proposed', 'running', 'measured', 'killed'].includes(newStatus.trim().toLowerCase())) {
+  const newOwner = prompt('Owner (leave blank to keep):', p.owner || '');
+  if (newOwner !== null && newOwner.trim()) p.owner = newOwner.trim();
+  const newStatus = prompt('Status (proposed / running / scaleup / kill):', normalizeStatus(p.status));
+  if (newStatus && ['proposed', 'running', 'scaleup', 'kill'].includes(newStatus.trim().toLowerCase())) {
     p.status = newStatus.trim().toLowerCase();
   }
+  p.last_edited = todayStr();
+  p.last_editor = editorName || 'unknown';
   markDirty();
   renderAll();
 }
@@ -1542,13 +1572,14 @@ function renameConvergence(id) {
 function renderSummary() {
   const wrap = document.getElementById('summary');
   if (!currentData) { wrap.innerHTML = ''; return; }
-  let totalPos = 0, totalNeg = 0, byStatus = { proposed: 0, running: 0, measured: 0, killed: 0 }, byOwner = {};
+  let totalPos = 0, totalNeg = 0, byStatus = { proposed: 0, running: 0, scaleup: 0, kill: 0 }, byOwner = {};
   const all = [];
   for (const arr of Object.values(currentData.pointsByNode || {})) all.push(...arr);
   for (const arr of Object.values(currentData.pointsByFlow || {})) all.push(...arr);
   all.forEach(p => {
     if (p.dir === '+') totalPos++; else totalNeg++;
-    byStatus[p.status] = (byStatus[p.status] || 0) + 1;
+    const st = normalizeStatus(p.status);
+    byStatus[st] = (byStatus[st] || 0) + 1;
     byOwner[p.owner] = (byOwner[p.owner] || 0) + 1;
   });
   const topOwners = Object.entries(byOwner).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([o, n]) => `${o} (${n})`).join(', ') || '—';
@@ -1565,7 +1596,7 @@ function renderSummary() {
       </div>
       <div class="summary-card">
         <div class="summary-card-lbl">Status spread</div>
-        <div class="summary-card-val" style="font-size:13px;font-weight:500">${byStatus.proposed}P · ${byStatus.running}R · ${byStatus.measured}M · ${byStatus.killed}K</div>
+        <div class="summary-card-val" style="font-size:13px;font-weight:500">${byStatus.proposed} Proposed · ${byStatus.running} Running · ${byStatus.scaleup} Scale up · ${byStatus.kill} Kill</div>
       </div>
       <div class="summary-card">
         <div class="summary-card-lbl">Most active owners</div>
@@ -1573,6 +1604,124 @@ function renderSummary() {
       </div>
     </div>
   `;
+}
+
+// ====================================================================
+// PER-PERSON SUMMARY
+// ====================================================================
+let personFilter = '';
+
+// Build a breadcrumb describing where a point lives in the funnel
+function nodeBreadcrumb(nodeId) {
+  // Channel?
+  const p = currentData.paths.find(p => p.id === nodeId);
+  if (p) return p.name;
+  // Subchannel?
+  for (const path of currentData.paths) {
+    const sub = path.subchannels.find(s => s.id === nodeId);
+    if (sub) return `${path.name} › ${sub.name}`;
+    // Stage (format: subId__stageId)
+    for (const sub2 of path.subchannels) {
+      for (const st of path.stages) {
+        if (nodeId === `${sub2.id}__${st.id}`) {
+          return `${path.name} › ${sub2.name} › ${st.name}`;
+        }
+      }
+    }
+  }
+  // Convergence?
+  const conv = currentData.convergence.find(c => c.id === nodeId);
+  if (conv) return conv.name;
+  return nodeId;
+}
+
+function flowBreadcrumb(flowId) {
+  // flowId = fromId__to__toId
+  const parts = flowId.split('__to__');
+  if (parts.length === 2) {
+    return `${nodeBreadcrumb(parts[0])} → ${nodeBreadcrumb(parts[1])}`;
+  }
+  return flowId;
+}
+
+// Collect all points by a given owner, with location
+function pointsByOwner(owner) {
+  const result = [];
+  for (const [nodeId, arr] of Object.entries(currentData.pointsByNode || {})) {
+    arr.forEach(p => {
+      if (p.owner === owner) result.push({ ...p, location: nodeBreadcrumb(nodeId), locType: 'node' });
+    });
+  }
+  for (const [flowId, arr] of Object.entries(currentData.pointsByFlow || {})) {
+    arr.forEach(p => {
+      if (p.owner === owner) result.push({ ...p, location: flowBreadcrumb(flowId), locType: 'flow' });
+    });
+  }
+  return result;
+}
+
+function renderPersonSummary() {
+  const wrap = document.getElementById('person-summary');
+  if (!wrap || !currentData) return;
+
+  const team = getTeamMembers();
+  // Default to first person if none selected
+  if (!personFilter && team.length > 0) personFilter = team[0];
+
+  const pts = pointsByOwner(personFilter);
+  const pos = pts.filter(p => p.dir === '+');
+  const neg = pts.filter(p => p.dir === '-' || p.dir === '−');
+
+  // Status counts for this person
+  const sc = { proposed: 0, running: 0, scaleup: 0, kill: 0 };
+  pts.forEach(p => { sc[normalizeStatus(p.status)]++; });
+
+  function itemHtml(p) {
+    const st = normalizeStatus(p.status);
+    return `
+      <div class="person-item">
+        <div class="person-item-title">${escapeHtml(p.title)}</div>
+        <div class="person-item-loc">📍 ${escapeHtml(p.location)}</div>
+        <div class="person-item-meta">
+          <span class="point-status ${st}">${escapeHtml(statusLabel(st))}</span>
+          ${p.created ? `<span>added ${escapeHtml(p.created)}</span>` : ''}
+          ${p.last_edited ? `<span>· edited ${escapeHtml(p.last_edited)}</span>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  wrap.innerHTML = `
+    <div class="person-summary-head">
+      <h3>By person</h3>
+      <select class="person-select" id="person-select">
+        ${team.map(m => `<option value="${escapeHtml(m)}" ${m === personFilter ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+      </select>
+    </div>
+    <div class="person-stat-line">
+      <strong>${escapeHtml(personFilter)}</strong> owns ${pts.length} point${pts.length === 1 ? '' : 's'} —
+      ${pos.length} helping, ${neg.length} hurting ·
+      ${sc.proposed} proposed, ${sc.running} running, ${sc.scaleup} scale up, ${sc.kill} kill
+    </div>
+    <div class="person-cols">
+      <div class="person-col pos">
+        <div class="person-col-head pos"><span>+ Helping</span><span>${pos.length}</span></div>
+        ${pos.length === 0 ? '<div class="person-empty">No helping points</div>' : pos.map(itemHtml).join('')}
+      </div>
+      <div class="person-col neg">
+        <div class="person-col-head neg"><span>− Hurting</span><span>${neg.length}</span></div>
+        ${neg.length === 0 ? '<div class="person-empty">No hurting points</div>' : neg.map(itemHtml).join('')}
+      </div>
+    </div>
+  `;
+
+  const sel = document.getElementById('person-select');
+  if (sel) {
+    sel.addEventListener('change', () => {
+      personFilter = sel.value;
+      renderPersonSummary();
+    });
+  }
 }
 
 // ====================================================================
@@ -1615,6 +1764,7 @@ function renderAll() {
   renderSankey();
   renderPanel();
   renderSummary();
+  renderPersonSummary();
   document.getElementById('editor-name-display').textContent = editorName || '—';
 }
 
@@ -1676,6 +1826,8 @@ document.addEventListener('click', e => {
 </div>
 
 <div id="summary" class="summary-table"></div>
+
+<div id="person-summary" class="person-summary"></div>
 
 <div class="panel" id="panel">
   <div class="panel-empty">Click any channel, sub-channel, stage, or flow line above to start adding points</div>
